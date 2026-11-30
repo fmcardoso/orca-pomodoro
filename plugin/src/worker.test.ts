@@ -12,6 +12,10 @@ let opened = 0
 main.env.openPanel = async () => {
   opened++
 }
+let played: { choice: string; volume: number }[] = []
+main.env.playSound = async (choice, volume) => {
+  played.push({ choice, volume })
+}
 
 const mounted: TestWorker[] = []
 async function mountOn(host = mockHost()) {
@@ -22,6 +26,7 @@ async function mountOn(host = mockHost()) {
 afterEach(async () => {
   while (mounted.length) await mounted.pop()!.deactivate()
   now = T0
+  played = []
 })
 
 const get = (w: TestWorker) => w.request('pomodoro.get') as Promise<Snapshot>
@@ -305,4 +310,75 @@ test('palette wording follows a break', async () => {
   assert.equal(await w.command('pomodoro.toggle'), 'Break paused')
   assert.equal(await w.command('pomodoro.toggle'), 'Break running ☕')
   assert.deepEqual(w.refusals, [])
+})
+
+test('a pomodoro ends with the kitchen timer, a break with the chime, at the set volume', async () => {
+  const w = await mountOn()
+  await w.request('pomodoro.start', { minutes: 25 })
+  now += 25 * MINUTE
+  await get(w)
+  assert.deepEqual(played, [{ choice: 'timer', volume: 80 }])
+  await w.request('pomodoro.startBreak', { minutes: 5 })
+  now += 5 * MINUTE
+  await get(w)
+  assert.deepEqual(played, [
+    { choice: 'timer', volume: 80 },
+    { choice: 'chime', volume: 80 }
+  ])
+  assert.equal(notifications(w).length, 2) // the notifications still show
+})
+
+test('the sound settings pick the sound, turn it off, or set the volume', async () => {
+  const w = await mountOn(mockHost({ settings: { focusSound: 'chime', breakSound: 'off', soundVolume: 35 } }))
+  await w.request('pomodoro.start', { minutes: 25 })
+  now += 25 * MINUTE
+  await get(w)
+  await w.request('pomodoro.startBreak', { minutes: 5 })
+  now += 5 * MINUTE
+  await get(w)
+  assert.deepEqual(played, [{ choice: 'chime', volume: 35 }])
+  assert.equal(notifications(w).length, 2)
+  await w.deactivate()
+  mounted.length = 0
+
+  const silent = await mountOn(mockHost({ settings: { soundVolume: 0 } }))
+  await silent.request('pomodoro.start', { minutes: 25 })
+  now += 25 * MINUTE
+  await get(silent)
+  assert.equal(played.length, 1)
+})
+
+test('a pomodoro that ended while Orca was closed is notified without a sound', async () => {
+  const host = mockHost({
+    storage: {
+      [STORE_KEY]: {
+        version: 1,
+        timer: { status: 'running', kind: 'focus', durationMs: 25 * MINUTE, focusMs: 25 * MINUTE, endsAt: T0 - 60 * MINUTE },
+        counts: {}
+      }
+    }
+  })
+  const w = await mountOn(host)
+  await get(w)
+  assert.equal(notifications(w).length, 1)
+  assert.deepEqual(played, [])
+})
+
+test('a sound that fails to play is logged and changes nothing else', async () => {
+  const real = main.env.playSound
+  main.env.playSound = async () => {
+    throw new Error('no player')
+  }
+  try {
+    const w = await mountOn()
+    await w.request('pomodoro.start', { minutes: 25 })
+    now += 25 * MINUTE
+    const snap = await get(w)
+    assert.deepEqual([snap.status, snap.todayCount], ['finished', 1])
+    assert.equal(notifications(w).length, 1)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.ok(w.logs.some((l) => l.includes('sound failed: no player')))
+  } finally {
+    main.env.playSound = real
+  }
 })

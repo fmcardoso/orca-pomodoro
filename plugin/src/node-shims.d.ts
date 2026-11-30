@@ -22,4 +22,5 @@ declare module 'node:path' {
 declare var process: {
   env: Record<string, string | undefined>
   execPath: string
+  platform: string
 }
