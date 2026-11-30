@@ -5,7 +5,20 @@
 // With a status bar item and `main`, Orca keeps this worker running while the plugin is enabled.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { PANEL_ID, STATE_EVENT, STORE_KEY } from './protocol.ts'
-import { openPanelWithCli } from './open-panel.ts'
+import { openPanelWithCli, pluginRoot } from './open-panel.ts'
+import {
+  BREAK_SOUND_KEY,
+  clampVolume,
+  DEFAULT_BREAK_SOUND,
+  DEFAULT_FOCUS_SOUND,
+  FOCUS_SOUND_KEY,
+  playFile,
+  SOUND_SETTING_KEYS,
+  soundChoice,
+  soundPath,
+  VOLUME_KEY,
+  type SoundChoice
+} from './sound.ts'
 import {
   BREAK_DONE_BODY,
   BREAK_DONE_TITLE,
@@ -39,10 +52,18 @@ import {
 
 export const STATUS_ITEM_ID = 'pomodoro'
 
-/** Swappable clock and panel opener, so tests can drive time without sleeping. */
+/** How long a run of setting changes (typing a volume) waits before playing one preview. */
+export const PREVIEW_DELAY_MS = 400
+
+/** Swappable clock, panel opener and sound player, so tests can drive time without sleeping. */
 export const env = {
   now: (): number => Date.now(),
-  openPanel: (orca: OrcaWorkerApi): Promise<void> => openPanelWithCli(orca, PANEL_ID)
+  openPanel: (orca: OrcaWorkerApi): Promise<void> => openPanelWithCli(orca, PANEL_ID),
+  playSound: async (choice: Exclude<SoundChoice, 'off'>, volume: number): Promise<void> => {
+    const root = pluginRoot()
+    if (!root) throw new Error('plugin folder not found')
+    await playFile(soundPath(root, choice), volume, process.platform)
+  }
 }
 
 type Mutation = (store: PomodoroStore, now: number) => PomodoroStore
@@ -57,6 +78,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let ticker: ReturnType<typeof setInterval> | null = null
   let endTimer: ReturnType<typeof setTimeout> | null = null
   let midnightTimer: ReturnType<typeof setTimeout> | null = null
+  let previewTimer: ReturnType<typeof setTimeout> | null = null
   let queue: Promise<unknown> = Promise.resolve()
 
   /** One operation at a time, so a tick and a click never both count the same pomodoro. */
@@ -72,6 +94,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch {
       return DEFAULT_MINUTES
     }
+  }
+
+  /** What plays when a `kind` timer ends, and how loud; read fresh each time. */
+  async function soundFor(kind: TimerKind): Promise<{ choice: SoundChoice; volume: number }> {
+    // Unreadable settings read as their defaults.
+    const read = (key: string) => orca.settings.get(key).catch(() => undefined)
+    const [choice, volume] = await Promise.all([
+      read(kind === 'break' ? BREAK_SOUND_KEY : FOCUS_SOUND_KEY),
+      read(VOLUME_KEY)
+    ])
+    return {
+      choice: soundChoice(choice, kind === 'break' ? DEFAULT_BREAK_SOUND : DEFAULT_FOCUS_SOUND),
+      volume: clampVolume(volume)
+    }
+  }
+
+  /** Never waits for the sound and never fails the caller: a missing player is only logged. */
+  async function playEndSound(kind: TimerKind): Promise<void> {
+    const { choice, volume } = await soundFor(kind)
+    if (choice === 'off' || volume === 0) return
+    env.playSound(choice, volume).catch((error: Error) => orca.log(`sound failed: ${error.message}`))
   }
 
   async function load(): Promise<PomodoroStore> {
@@ -119,6 +162,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const fresh = now - endedAt <= FINISHED_LINGER_MS
     orca.log(`${kind === 'break' ? 'break' : 'pomodoro'} finished (${endedOn}: ${count})`)
     if (kind === 'break' && !fresh) return
+    // A pomodoro that ended while Orca was closed is still notified, but not rung for.
+    if (fresh) await playEndSound(kind)
     try {
       await orca.host.call(
         'notifications.show',
@@ -256,8 +301,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     return undefined
   })
 
-  // The person changed the default length in Settings: apply it if nothing is counting.
+  // The person changed the default length in Settings: apply it if nothing is counting. Changing
+  // a sound or the volume plays it once, so it can be heard without waiting for a timer.
   const settingsSub = orca.settings.onDidChange(({ key }) => {
+    if (SOUND_SETTING_KEYS.includes(key)) {
+      if (previewTimer) clearTimeout(previewTimer)
+      previewTimer = setTimeout(() => {
+        previewTimer = null
+        void playEndSound(key === BREAK_SOUND_KEY ? 'break' : 'focus')
+      }, PREVIEW_DELAY_MS)
+      return
+    }
     if (key !== 'focusMinutes') return
     void focusMinutes().then((m) => apply((s) => setMinutes(s, m)))
   })
@@ -277,6 +331,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   stopCurrent = () => {
     disposed = true
     clearTimers()
+    if (previewTimer) clearTimeout(previewTimer)
     settingsSub.dispose()
     storageSub.dispose()
   }

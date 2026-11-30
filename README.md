@@ -25,6 +25,10 @@ right sidebar.
   pomodoro. When it ends, **Start** goes back to a pomodoro of the length you had before.
 - **Notifications:** when a pomodoro ends, a system notification "Pomodoro done 🍅" with the day's
   count and the suggested break; when a break ends, "Break over ☕".
+- **Sounds:** along with the notification, a pomodoro ends with a kitchen-timer ring and a break
+  with a soft chime (Settings → Pomodoro picks each one, Kitchen timer / Chime / Off, and the
+  volume; changing one plays it once). A pomodoro that ended while Orca was closed is notified
+  without a sound.
 
 | Focus | Paused | Done (break proposed) | Break | Dark |
 | --- | --- | --- | --- | --- |
@@ -81,7 +85,7 @@ The first time, Orca answers `approval_required` with the list of accesses and a
 - running its own code in a Node process (`trusted-worker`);
 - `notifications:show` — the notification when a pomodoro ends;
 - `storage:own` — keeps the timer and the daily count;
-- `settings:own` — reads the `focusMinutes` setting.
+- `settings:own` — reads the `focusMinutes` and sound settings.
 
 Adding or renaming a command or shortcut in `orca-plugin.json` changes the approval, so the plugin
 stops running until you approve it again.
@@ -96,6 +100,8 @@ To develop: `orca plugin dev watch plugin --check --shot plugin/.orca/shots --js
   **Open Pomodoro**, **Focus 25 min**, **Focus 50 min**, **Start break** (the suggested one).
 - Settings → Pomodoro → **Focus minutes** (`focusMinutes`, 1–180, default 25): the length used
   when the timer is stopped.
+- Settings → Pomodoro → **Pomodoro end sound** (`focusSound`, default Kitchen timer), **Break end
+  sound** (`breakSound`, default Chime) and **Sound volume** (`soundVolume`, 0–100, default 80).
 
 ## How it works
 
@@ -109,6 +115,11 @@ To develop: `orca plugin dev watch plugin --check --shot plugin/.orca/shots --js
 - Counts are stored by local date (`YYYY-MM-DD`), so they roll over by themselves at midnight.
 - The worker updates the status bar once a second only while running, tells open panels with
   `panels.post`, and the panel also listens to `storage.onDidChange`.
+- Sounds: `notifications.show` takes no sound, so the worker plays a WAV from
+  `assets/sounds` with the system's player (`afplay` on macOS, `paplay` or `aplay` on Linux,
+  PowerShell's `SoundPlayer` on Windows). The two WAVs are synthesized by
+  `scripts/make-sounds.py` (`python3 scripts/make-sounds.py`, needs numpy), so no third-party
+  audio ships with the plugin.
 - Opening the panel: the host has no method for it, so the worker runs
   `orca plugin open <key> --panel pomodoro` through `child_process` (the CLI from
   `ORCA_CLI_COMMAND`, from the app bundle, or `orca` on the PATH), finding its own key with
@@ -126,6 +137,7 @@ orca plugin check . --json
 ```
 
 Files (in `plugin/`): `src/timer.ts` (pure logic), `src/worker.ts`, `src/open-panel.ts`,
+`src/sound.ts`,
 `src/panel.html` + `panel.css` + `panel-main.ts` (DOM) + `panel-view.ts` (the panel's testable
 logic), `src/sprites.ts` (Costelão, frame by frame, the same as in the design rounds), tests in
 `src/*.test.ts`.
